@@ -1,0 +1,301 @@
+======================================================================
+ 88020 - Administración y Servicios de Sistemas Operativos (ASSIO)
+ Práctica 4: Monitorización, tareas programadas y mantenimiento
+ Servidor aurora6 (AURORA-6) - Grupo ESA
+ Sergio Herrero (usuario_b) · Eduardo Manzano (usuario_c) · Alex Zheng (usuario_a)
+
+ Comandos usados en la práctica. Se toman los de usuario_a en los
+ apartados comunes (1, 3 y 5). En los apartados 2 y 4 cada miembro
+ tenía un escenario y un script distintos, así que van los tres.
+ Horas en UTC (hora de la VM).
+======================================================================
+
+
+######################################################################
+# 0. ACCESO AL SERVIDOR (desde el equipo personal, vía Tailscale)
+######################################################################
+
+ssh -p 2222 usuario_a@100.90.230.127
+
+
+######################################################################
+# APARTADO 1. ESTADO INICIAL DEL SISTEMA (línea base) - usuario_a
+######################################################################
+
+date
+whoami
+hostname
+top                 # procesos, CPU (us, sy, id, wa), memoria y carga. Salir con q
+free -h             # RAM y swap; "available" = memoria realmente libre
+df -h               # espacio usado y libre por partición
+ip a                # interfaces y direcciones IP (enp0s3 -> 10.0.2.15/24)
+uptime              # tiempo encendido, usuarios y carga media (1, 5, 15 min)
+nproc               # número de núcleos (2)
+
+
+######################################################################
+# APARTADO 2. DIAGNÓSTICO INDIVIDUAL POR RECURSO
+######################################################################
+
+# ---------------------------------------------------------------
+# 2A. Miembro A - usuario_a (CPU / RAM)
+# ---------------------------------------------------------------
+
+# Antes
+date
+uptime
+ps aux --sort=-%cpu | head
+free -h
+
+# Durante (sesión 1: generador; sesión 2: observación)
+/opt/aurora6/tools/generar_carga_cpu.sh        # 60 s, 1 proceso, 64 MiB (aurora6-cpu)
+date
+who
+top
+ps aux --sort=-%cpu | head
+free -h
+uptime
+
+# Después
+date
+uptime
+free -h
+ps aux --sort=-%cpu | head
+
+# Validación desde otra sesión SSH (usuario_b)
+date
+w
+ps aux --sort=-%cpu | head
+
+
+# ---------------------------------------------------------------
+# 2B. Miembro B - usuario_b (red)
+# ---------------------------------------------------------------
+
+# Antes, durante y después (mismo comando en los tres momentos)
+date -Is; ping -c 10 10.0.2.2; ip -s link show enp0s3; ss -tuna
+
+# Generador de tráfico ICMP (destino, segundos, intervalo)
+/opt/aurora6/tools/generar_trafico_red.sh 10.0.2.2 60 1
+
+# Validación desde otra sesión SSH (usuario_c)
+date -Is; whoami; ip -s link show enp0s3; ping -c 4 10.0.2.2
+
+
+# ---------------------------------------------------------------
+# 2C. Miembro C - usuario_c (disco)
+# ---------------------------------------------------------------
+
+# Antes: /tmp es tmpfs (RAM), así que la prueba se hace en ~/p4disco (ext4)
+mkdir -p ~/p4disco
+date -Is
+findmnt -T /tmp
+findmnt -T ~/p4disco
+df -h /
+df -B1 /
+du -sh ~/p4disco/aurora6-* 2>/dev/null
+
+# Durante (ventana 1): 128 MiB en 120 s
+/opt/aurora6/tools/generar_carga_disco.sh 128 120 ~/p4disco
+
+# Durante (ventana 2): 4 muestras cada 25 s
+for i in 1 2 3 4; do
+  echo "===== muestra $i"; date -Is; df -h /; df -B1 /
+  du -sh ~/p4disco/aurora6-*
+  top -b -n 1 -u usuario_c | head -15
+  sleep 25
+done
+
+# Después
+date -Is
+df -h /
+df -B1 /
+du -sh ~/p4disco/aurora6-*
+ls -lh ~/p4disco/aurora6-disco-*/
+
+# Limpieza (comando exacto que imprime el generador)
+rm -f -- /home/usuario_c/p4disco/aurora6-disco-ca42s7k1/datos.bin /home/usuario_c/p4disco/aurora6-disco-ca42s7k1/LEEME.txt && rmdir -- /home/usuario_c/p4disco/aurora6-disco-ca42s7k1
+df -B1 /
+ls -la ~/p4disco
+
+# Validación desde otra sesión SSH (usuario_b), con una ejecución corta
+/opt/aurora6/tools/generar_carga_disco.sh 64 60 ~/p4disco      # lo lanza usuario_c
+whoami; date -Is; df -h /; df -B1 /                              # usuario_b
+top -b -n 1 -u usuario_c | head -15
+sleep 20; df -h /; df -B1 /
+
+
+######################################################################
+# APARTADO 3. SUPERVISIÓN DE LOGS - usuario_a
+######################################################################
+
+# Eventos de los últimos 15 minutos: sesiones SSH, sudo y cron
+sudo journalctl --since "15 minutes ago" --no-pager | grep -iE "accepted|session opened|sudo|cron"
+
+# Avisos y errores desde el arranque
+sudo journalctl -p warning -b --no-pager
+
+# Inicios de sesión del servicio SSH
+sudo journalctl -u ssh
+
+
+######################################################################
+# APARTADO 4. AUTOMATIZACIÓN CON CRON
+######################################################################
+
+# ---------------------------------------------------------------
+# 4A. Miembro A - usuario_a: status_cpu.sh (crontab de usuario)
+# ---------------------------------------------------------------
+
+# Script ~/aurora6/status_cpu.sh
+mkdir -p ~/aurora6
+nano ~/aurora6/status_cpu.sh
+
+#!/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/var/log/aurora6/status_cpu.log
+echo "===== $(date '+%Y-%m-%d %H:%M:%S') =====" >> "$LOG"
+uptime >> "$LOG"
+echo "Carga media (1, 5, 15 min): $(cut -d' ' -f1-3 /proc/loadavg)" >> "$LOG"
+
+# Permisos y preparación del log
+chmod +x ~/aurora6/status_cpu.sh
+sudo mkdir -p /var/log/aurora6
+sudo chmod 755 /var/log/aurora6
+sudo touch /var/log/aurora6/status_cpu.log
+sudo chown usuario_a /var/log/aurora6/status_cpu.log
+ls -ld /var/log/aurora6
+ls -l /var/log/aurora6/
+
+# Prueba manual
+~/aurora6/status_cpu.sh
+cat /var/log/aurora6/status_cpu.log
+
+# Programación cada minuto
+crontab -e
+* * * * * /home/usuario_a/aurora6/status_cpu.sh
+crontab -l
+
+# Comprobación de las entradas automáticas (18:09, 18:10, 18:11...)
+tail -n 20 /var/log/aurora6/status_cpu.log
+
+# Desactivar al terminar: crontab -e y comentar la línea
+# * * * * * /home/usuario_a/aurora6/status_cpu.sh
+
+
+# ---------------------------------------------------------------
+# 4B. Miembro B - usuario_b: status_red.sh (cron de sistema)
+# ---------------------------------------------------------------
+
+cat /opt/aurora6/tools/status_red.sh
+
+#!/bin/bash
+# ASSIO P4 · Miembro B: fecha y estadísticas básicas de interfaz.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 027
+
+if [[ ${1:-} == --help ]]; then
+    echo 'Uso: status_red.sh [INTERFAZ]  |  LOG_DIR=/ruta status_red.sh [INTERFAZ]'
+    echo 'Sin interfaz registra todas. Salida: LOG_DIR/status_red.log.'
+    exit 0
+fi
+[[ $# -le 1 ]] || { echo 'Error: indica como máximo una interfaz.' >&2; exit 2; }
+command -v ip >/dev/null || { echo 'Error: falta ip (paquete iproute2).' >&2; exit 1; }
+INTERFAZ="${1:-}"
+if [[ -n "$INTERFAZ" ]]; then
+    ip link show dev "$INTERFAZ" >/dev/null || {
+        printf 'Error al consultar %s. Revisa el nombre (ip -br link) y los permisos.\n' "$INTERFAZ" >&2
+        exit 2
+    }
+fi
+
+LOG_DIR="${LOG_DIR:-/var/log/aurora6}"
+mkdir -p -- "$LOG_DIR"
+{
+    printf '=== %s | interfaz=%s ===\n' "$(date --iso-8601=seconds)" "${INTERFAZ:-todas}"
+    if [[ -n "$INTERFAZ" ]]; then ip -s link show dev "$INTERFAZ"; else ip -s link show; fi
+    printf '\n'
+} >> "$LOG_DIR/status_red.log"
+
+# Línea habilitada en /etc/cron.d/aurora6-p4 (usuario root, cada minuto)
+* * * * * root /opt/aurora6/tools/status_red.sh enp0s3 >> /var/log/aurora6/cron_red.error.log 2>&1
+
+# Comprobación: cron activo y entradas automáticas (17:48, 17:49, 17:50)
+systemctl is-active cron; sleep 185; date -Is; sudo cat /var/log/aurora6/status_red.log
+
+# Desactivar al terminar
+sudo sed -i 's|^\* \* \* \* \* root /opt/aurora6/tools/status_red.sh|# * * * * * root /opt/aurora6/tools/status_red.sh|' /etc/cron.d/aurora6-p4
+cat /etc/cron.d/aurora6-p4
+
+
+# ---------------------------------------------------------------
+# 4C. Miembro C - usuario_c: status_disco.sh (cron de sistema)
+# ---------------------------------------------------------------
+
+cat /opt/aurora6/tools/status_disco.sh
+
+#!/bin/bash
+# ASSIO P4 · Miembro C: fecha y uso de los sistemas de archivos.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 027
+
+if [[ ${1:-} == --help ]]; then
+    echo 'Uso: status_disco.sh [RUTA]  |  LOG_DIR=/ruta status_disco.sh [RUTA]'
+    echo 'Sin ruta registra todos los sistemas de archivos. Salida: LOG_DIR/status_disco.log.'
+    exit 0
+fi
+[[ $# -le 1 ]] || { echo 'Error: indica como máximo una ruta.' >&2; exit 2; }
+if [[ $# -eq 1 && ! -e "$1" ]]; then
+    printf 'Error: no existe la ruta %s.\n' "$1" >&2
+    exit 2
+fi
+
+LOG_DIR="${LOG_DIR:-/var/log/aurora6}"
+mkdir -p -- "$LOG_DIR"
+{
+    printf '=== %s | ruta=%s ===\n' "$(date --iso-8601=seconds)" "${1:-todos}"
+    if [[ $# -eq 1 ]]; then df -h -- "$1"; else df -h; fi
+    printf '\n'
+} >> "$LOG_DIR/status_disco.log"
+
+# Prueba manual
+ls -l /opt/aurora6/tools/status_disco.sh
+sudo /opt/aurora6/tools/status_disco.sh /
+sudo tail -n 15 /var/log/aurora6/status_disco.log
+
+# Programación cada minuto en /etc/cron.d/aurora6-p4
+sudo tee /etc/cron.d/aurora6-p4 > /dev/null <<'FIN'
+SHELL=/bin/bash
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+# Minuto hora día_mes mes día_semana usuario comando
+* * * * * root /opt/aurora6/tools/status_disco.sh / >> /var/log/aurora6/cron_disco.error.log 2>&1
+FIN
+sudo chown root:root /etc/cron.d/aurora6-p4
+sudo chmod 0644 /etc/cron.d/aurora6-p4
+cat /etc/cron.d/aurora6-p4
+
+# Comprobación de las entradas automáticas (17:21, 17:22, 17:23)
+sudo tail -n 30 /var/log/aurora6/status_disco.log
+sudo ls -l /var/log/aurora6/
+sudo journalctl -u cron --since "2026-12-03 17:20" --no-pager | grep status_disco | tail -6
+sudo cat /var/log/aurora6/cron_disco.error.log
+
+# Desactivar al terminar
+sudo sed -i 's/^\* \* \* \* \* root/# * * * * * root/' /etc/cron.d/aurora6-p4
+cat /etc/cron.d/aurora6-p4
+
+
+######################################################################
+# APARTADO 5. MANTENIMIENTO Y CIERRE - usuario_a
+######################################################################
+
+sudo apt autoremove      # quita paquetes que ya no se usan
+sudo apt clean           # vacía la caché de paquetes descargados
+
+# Comprobación del espacio tras la limpieza
+date -Is; sudo du -sh /var/log /var/cache/apt/archives; df -h /
